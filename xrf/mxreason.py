@@ -297,7 +297,13 @@ class MXReasoner:
             an abductive explanation for the prediction (not necessarily a
             minimal one).
         """
-
+        if len(self.scores):
+            win = max(self.scores, key=lambda k: self.scores[k])
+            if win != self.target and self.scores[win]>0:
+                self.order = sorted(self.scores, key=lambda k: self.scores[k], reverse=True)
+        else:
+            self.order = [clid for clid in self.oracles] # default order
+            
         # resetting the scores
         self.scores = {clid: 0 for clid in self.oracles}
 
@@ -306,7 +312,7 @@ class MXReasoner:
 
         if self.ortype == 'int':
             # using internal MaxSAT solver incrementally
-            for clid in self.oracles:
+            for clid in self.order: #self.oracles:
                 if clid == self.target:
                     continue
 

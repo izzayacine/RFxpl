@@ -12,7 +12,7 @@ import resource
 from data import Data
 from .tree import Forest
 
-from .encode import SATEncoder, MXEncoder
+from .encode import SATEncoder, MXEncoder, SMTEncoder
 from .explain import SATExplainer, MXExplainer
 
 
@@ -232,7 +232,7 @@ class XRF(object):
         del self.cls
         self.cls = None
         
-    def encode(self, inst, etype='maxsat'):
+    def encode(self, inst, etype='maxsat', rlx=3):
         """
             Encode a tree ensemble trained previously.
         """
@@ -247,10 +247,12 @@ class XRF(object):
         
         if etype == 'sat':    
             self.enc = SATEncoder(self.f, self.ffnames)
+        elif etype == 'maxsat': 
+            self.enc = MXEncoder(self.f, self.ffnames, relax=rlx)
         else:
-            assert (etype == 'maxsat') 
-            self.enc = MXEncoder(self.f, self.ffnames)
-        
+            assert (etype == 'smt')
+            self.enc = SMTEncoder(self.f, self.ffnames)
+            
         #inst = self.data.transform(np.array(inst))[0]
         self.enc.encode(np.array(inst))
         
@@ -262,17 +264,24 @@ class XRF(object):
             print('c nof clauses:', self.enc.nClauses) # number of clauses    
             print('c encoding time: {0:.3f}'.format(time))            
         
-    def explain(self, inst, xtype='abd', etype='maxsat', smallest=False):
+    def explain(self, inst, xtype='abd', etype='maxsat', smallest=False, **kwargs):
         """
             Explain a prediction made for a given sample with a previously
             trained RF.
         """
         
+        bounds= kwargs.get('bounds', None) 
+        slv_name= kwargs.get('oracle', 'g3')
+        rlx= kwargs.get('rlx', 2)
+        # fix this, and use instead Option/config argument
+        ucld = kwargs.get('ucld', True)
+        unit_mcs = kwargs.get('unit_mcs', True)
+        
         time = resource.getrusage(resource.RUSAGE_CHILDREN).ru_utime + \
                 resource.getrusage(resource.RUSAGE_SELF).ru_utime          
         
         if 'enc' not in dir(self):
-            self.encode(inst, etype)
+            self.encode(inst, etype, rlx)
         
         inpvals = self.readable_data(inst)
         #inpvals = np.asarray(inst)
@@ -288,7 +297,10 @@ class XRF(object):
         #print("inps: {0}".format(inps))
         
         if etype == 'maxsat':
-            self.x = MXExplainer(self.enc, inps, preamble, self.class_names, verb=self.verbose)
+            self.x = MXExplainer(self.enc, inps, preamble, self.class_names, bounds=bounds,\
+                                 slv=slv_name, verb=self.verbose)
+            self.x.ucld = ucld
+            self.x.unit_mcs = unit_mcs
         else:    
             self.x = SATExplainer(self.enc, inps, preamble, self.class_names, verb=self.verbose)
         #inst = self.data.transform(np.array(inst))[0]

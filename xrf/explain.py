@@ -1,5 +1,6 @@
 
 import resource
+import numpy as np
 
 from .encode import SATEncoder, MXEncoder
 
@@ -13,6 +14,8 @@ from pysat.examples.rc2 import RC2
 from pysat.pb import PBEnc
 
 from .mxreason import MXReasoner, ClassEnc
+from ortools.sat.python import cp_model
+from bunch import Bunch
 
 #
 #==============================================================================
@@ -41,10 +44,7 @@ class SATExplainer(object):
         self.sel2fid = {}  # selectors to original feature ids
         self.sel2vid = {}  # selectors to categorical feature ids
         self.sel2v = {} # selectors to (categorical/interval) values
-        
-        #for i in range(self.enc.num_class):
-        #    self.csel.append(self.enc.newVar('class{0}'.format(i)))
-        #self.csel = self.enc.newVar('class{0}'.format(self.enc.target))
+        self.in2Iid = [] # input-data to interval/cat-value id
                
         # preparing the selectors
         for i, (inp, val) in enumerate(zip(self.inps, sample), 1):
@@ -67,6 +67,7 @@ class SATExplainer(object):
                     p = -p
                 else:
                     self.sel2v[selv] = p
+                    self.in2Iid.append(int(j))
                     
                 self.cnf.append([-selv, p])
                 #self.enc.printLits([-selv, p])
@@ -85,6 +86,7 @@ class SATExplainer(object):
                 for j,p in enumerate(self.enc.ivars[inp]):
                     cl = [-selv]
                     if j == self.enc.imaps[inp][v]:
+                        self.in2Iid.append(j)
                         cl += [p]
                         self.sel2v[selv] = p
                     else:
@@ -92,7 +94,8 @@ class SATExplainer(object):
                     
                     self.cnf.append(cl)
                     #self.enc.printLits(cl)
-
+            else:
+                self.in2Iid.append(None)
         
     
     def explain(self, sample, xtype='abd', smallest=False):
@@ -123,7 +126,8 @@ class SATExplainer(object):
         del self.cnf
         self.cnf = None
         # delete sat solver
-        self.slv.delete()
+        if self.slv:
+            self.slv.delete()
         self.slv = None
         
         if self.verbose:
@@ -251,7 +255,7 @@ class SATExplainer(object):
             print("expl-selctors: ", expl)
             preamble = [self.preamble[i] for i in expl]
             pred = self.target_name[self.enc.target]
-            print(f'  explanation: "IF {" AND ".join([f"!({p})" for p in preamble])} THEN class ≠ {pred}"')
+            print(f'  explanation: "IF {" AND ".join([f"¬({p})" for p in preamble])} THEN class ≠ {pred}"')
             
         return expl
     
@@ -572,9 +576,12 @@ class MXExplainer(SATExplainer):
         A MaxSAT-inspired minimal explanation extractor for Random Forest models.
     """
 
-    def __init__(self, enc, inps, preamble, target_name, verb=1):
+    def __init__(self, enc, inps, preamble, target_name, bounds=None, slv='g3', verb=1):
         super(MXExplainer, self).__init__(enc, inps, preamble, target_name, verb)
-
+        self.slv_name = slv
+        self.x_min, self.x_max = bounds if bounds else (None, None)
+        self.ucld = True
+        self.unit_mcs = True
 
     def _prepare_encoding(self, encoding):
         for label in range(self.enc.num_class):
@@ -601,7 +608,7 @@ class MXExplainer(SATExplainer):
         self._prepare_encoding(encoding)                
 
         # MaxSAT oracle
-        oracle = MXReasoner(encoding, self.enc.target, solver='g3', oracle='int', am1=True,
+        oracle = MXReasoner(encoding, self.enc.target, solver=self.slv_name, oracle='int', am1=True,
                 exhaust=True, minz=True, trim=0)       
                 
         for i, p in enumerate(self.assums):
@@ -622,90 +629,257 @@ class MXExplainer(SATExplainer):
         
     def _mcs(self):
         """
-            Linear search algo for extracting a CXp (MCS)
+            Linear search + CLD algo for extracting a CXp (MCS)
         """
         encoding = {}
         self._prepare_encoding(encoding)  
+        self.calls = 0
         
         # MaxSAT oracle
-        self.slv = MXReasoner(encoding, self.enc.target, solver='g3', oracle='int', am1=True,
+        self.slv = MXReasoner(encoding, self.enc.target, solver=self.slv_name, oracle='int', am1=True,
                 exhaust=True, minz=True, trim=0)  
-        
 #         assert(self.slv.get_coex(self.assums,  early_stop=True) is None)
+
+        def do_cld_check(fd, ss_assumps, bb_assumps, setd):
+            """
+                Do the "clause :math:`D`" check.
+            """
+            # adding a selector literal to clause D
+            assert (self.slv.ortype == 'int')
+            topv = max([self.slv.oracles[clid].pool.top for clid in self.slv.oracles])
+            topv += 1
+            sel = topv
+            cld = fd+[-sel]
+
+            # adding clause D
+            # self.oracle.add_clause(cld)
+            # self.ss_assumps.append(sel)
+            for clid in self.slv.oracles:
+                self.slv.oracles[clid].add_clause(cld) 
+            
+            setd = []
+            st = self.slv.get_coex(ss_assumps+[sel]+bb_assumps, early_stop=True)
+            
+            if st: 
+                for l in cld[:-1]:
+                    # filtering all satisfied literals
+                    if st[abs(l) - 1] > 0:
+                        ss_assumps.append(l)
+                    else:
+                        setd.append(l)      
+            else:
+                # clause D is unsatisfiable => all literals are backbones
+                bb_assumps.extend([-h for h in fd])
+
+            # deactivating clause D
+            for clid in self.slv.oracles:
+                self.slv.oracles[clid].add_clause([-sel])
+            
+            return ss_assumps, bb_assumps, setd
+        
 
         # setting preferred polarities
         for clid in self.slv.oracles:
             self.slv.oracles[clid].oracle.set_phases(self.assums) 
+        
+        # unit-size check
+        if self.unit_mcs:
+            for i,p in enumerate(self.assums):
+                self.calls += 1
+                if self.slv.get_coex(self.assums[:i]+self.assums[i+1:], early_stop=True):
+                    return [self.sel2fid[p]]
+
+        # over-approx
         model = self.slv.get_coex([], early_stop=True)
         assert (len(model))
-        # self.assums = [-h for h in self.assums]
         self.assums = [p if model[abs(p)-1]>0 else -p for p in self.assums]
         # self.enc.printLits(self.assums) 
         
-        for i, p in enumerate(self.assums):
-            if p > 0:
-                continue
-            to_test = self.assums[:i] + self.assums[(i + 1):] + [-p, self.sel2v[-p]]
-            if self.slv.get_coex(to_test,  early_stop=True):
-                self.assums[i] = -p
-        mcs = [self.sel2fid[-p] for p in self.assums if p < 0]
-        #oracle.delete() 
+        bb_assumps = []
+        ss_assumps = [p for p in self.assums if p>0]
+        setd = [-p for p in self.assums if p<0]
+        
+        i = 0
+        while i < len(setd):
+            #============================#
+            if self.ucld:
+                ss_assumps, bb_assumps, setd = do_cld_check(setd[i:], ss_assumps, bb_assumps, setd)
+                i = 0
+                self.calls += 1
+            #=========================#
+            if setd:
+                # if may be empty after the clause D check
+                ss_assumps.append(setd[i])
+                st = self.slv.get_coex(ss_assumps + bb_assumps, early_stop=True)
+                if not st:
+                    ss_assumps.pop()
+                    bb_assumps.append(-setd[i])
+                else:
+                    wclid = max(self.slv.scores, key=lambda k: self.slv.scores[k])
+                    assert (wclid != self.slv.target)
+                    st2 = [self.slv.oracles[wclid]._map_extlit(ext_lit) for ext_lit in st if ext_lit]
+                    self.slv.oracles[wclid].oracle.set_phases(st2)  
+                    
+                self.calls += 1    
+            i += 1
+            
+        mcs = [self.sel2fid[-p] for p in bb_assumps] 
+        
+#         for i, p in enumerate(self.assums):
+#             if p > 0:
+#                 continue
+#             to_test = self.assums[:i] + self.assums[(i + 1):] + [-p, self.sel2v[-p]]
+#             if self.slv.get_coex(to_test,  early_stop=True):
+#                 self.assums[i] = -p
+#         mcs = [self.sel2fid[-p] for p in self.assums if p < 0]
+#         #oracle.delete() 
         
         return mcs
     
     
-    def _mmcs(self):
-        # computed smallest CXp
-        cxps = []
+    def _mmcs(self, L_norm='l0'):
+        """
+            computed smallest CXp, w.r.t. L0/L1- norm distance
+        """
+        L_norm = 'L1'
+        
+        sCXp, rtimes = None, []
+        lb = len(self.assums)
+        
+        def ortools_oracle(wcnf, pb, lb):
+            def l2bv(l):
+                if l > 0:
+                    bv = bvars[abs(l) - 1]
+                else:
+                    bv = ~bvars[abs(l) - 1]
+                return bv
+
+            model = cp_model.CpModel()
+            slv = cp_model.CpSolver()
+            slv.parameters.max_time_in_seconds = 600.0
+            
+            bvars = [model.new_bool_var(name=f'x_{i + 1}') for i in range(wcnf.nv)]
+
+            for cl in wcnf.hard:
+                cl = [l2bv(l) for l in cl]
+                model.add_bool_or(cl)
+
+            model.add_linear_constraint(sum([w * l2bv(l) for l, w in zip(pb.lhs, pb.coeffs)]), pb.lb, pb.ub)
+            model.add(sum([~l2bv(l) for l in self.assums]) <= lb)
+
+            if L_norm.lower() == 'l0':
+                model.minimize(sum([~l2bv(l) for l in self.assums]))
+            else: # L1-norm
+                model.maximize(sum([w * l2bv(cl[0]) for cl, w in zip(wcnf.soft, wcnf.wght)]))
+
+            status = slv.solve(model)
+            if status == cp_model.OPTIMAL or status == cp_model.FEASIBLE:
+                exp = [self.sel2fid[h] for h in self.assums if slv.value(~l2bv(h))]
+            else:
+                exp = None
+
+            return exp       
+        
+        def pysat_oracle(wcnf, pb_cnf, lb):
+
+            for cl in pb_cnf:
+                wcnf.append(cl)
+
+            amk = CardEnc.atmost(lits=[-l for l in self.assums], top_id=wcnf.nv + 1, bound=lb)
+            for cl in amk.clauses:
+                wcnf.append(cl)
+
+            if L_norm.lower() == 'l0':
+                slv = RC2(wcnf, solver='g3', adapt=False, exhaust=True, minz=False, trim=5)
+            else: # L1-norm
+                slv = RC2Stratified(wcnf, solver='g3', adapt=True, blo='full', exhaust=True, minz=True, trim=0)
+
+            model = slv.compute()
+            if model:
+                expl = [self.sel2fid[p] for p in self.assums if (model[abs(p) - 1] < 0)]
+            else:
+                expl = None 
+                
+            return expl    
+        
         for cid in range(self.enc.num_class):
             if cid == self.enc.target:
                 continue
             wcnf = WCNF()
-            #wcnf = WCNFPlus()
             wcnf.extend(self.cnf.clauses)
-        
+            
             # weight and the current & target class
             wght, lhs, cost = [], [], 0
+            ub = 0
             for (lit, w1), (lit2, w2) in zip(self.enc.leaves[cid], self.enc.leaves[self.enc.target]):
                 assert (lit == lit2)
                 if (w1 - w2):
-                    w = (w1 - w2)*(10 ** 1)
-                    cost += 0 if w>0 else -w
-                    w, l = (w, lit) if w>0 else (-w, -lit)           
+                    w = (w1 - w2) * (10 ** self.enc.relax)    ########## TO CHECK with xreason
+                    cost += 0 if w > 0 else -w
+                    w, l = (w, lit) if w > 0 else (-w, -lit)
+                    ub += w
                     wght.append(w)
-                    lhs.append(l)
-#                     wght.append(w1 - w2)
-#                     wght[-1] *= (10 ** 2)
-#                     lhs.append(lit)                    
-              
-#             wcnf.extend(self.enc.soft[cid].hard)
-#             lhs = [cl[0] for cl in self.enc.soft[cid].soft]
-#             wght = [w *(10 ** self.enc.relax) for w in self.enc.soft[cid].wght]
-#             #print(min(wght), max(wght), min(self.enc.soft[cid].wght), max(self.enc.soft[cid].wght))
-#             print("PB", len(lhs), len(self.enc.soft[cid].wght))
-#             cost = self.enc.soft[cid].cost*(10 ** self.enc.relax)
-#             cls = PBEnc.atleast(lits=lhs, weights=wght, bound=cost, vpool=self.enc.vpool)
-#             print(len(cls.clauses))
+                    lhs.append(l)                   
             
-            cls = PBEnc.atleast(lits=lhs, weights=wght, bound=cost, vpool=self.enc.vpool) # EncType.native=6
-#             print(len(cls.atmosts[0][0]), (cls.atmosts[0][1]), len(cls.atmosts[0][2]))
-#             for atms in cls.atmosts: 
-#                 wcnf.append(atms, is_atmost=True)
-            wcnf.extend(cls.clauses)
+            #print(len(self.enc.leaves[cid]), len(self.enc.soft[cid].soft + self.enc.soft[cid].hard))
+            assert cost < ub
             
-            for h in self.assums:
-                wcnf.append([h], weight=1)
             
-            with RC2(wcnf, solver='g3', adapt=False, exhaust=True, minz=False, trim=5) as self.slv:
-                model = self.slv.compute()
-                assert (model)
-                expl = [self.sel2fid[p] for p in self.assums if (model[abs(p) - 1] < 0)]
-                cxps.append(expl)
-            if len(expl) == 1:
-                break
-            #print(cxps)    
-            expl = min(cxps, key=lambda x: len(x))   
-        return expl
+            if L_norm.lower() == 'l0':
+                for h in self.assums:
+                    wcnf.append([h], weight=1)
+            elif L_norm.lower() == 'l1':
+                assert ((self.x_min is not None) and (self.x_max is not None))
+                for h in self.assums:
+                    i = self.sel2fid[h]
+                    f = f'f{i}'
+                    splits = np.array([self.x_min[i]] + self.enc.intvs[f][:-1] + [self.x_max[i]])
+                    splits = (splits - self.x_min[i]) / (self.x_max[i] - self.x_min[i])
+                    medians = [(splits[j + 1] + x) / 2.0 for j, x in enumerate(splits[:-1])]
+                    mu = medians[self.in2Iid[i]]
+                    wghts = 1.0 - abs(mu - medians)
+                    wghts = np.round(wghts, self.enc.relax)
+                    #if len(wghts) == 2:
+                    #    print("medians", medians)
+                    #    print("splits", splits)
+                    #    print(self.in2Iid[i], mu)
+                    for l, w in zip(self.enc.ivars[f], wghts):
+                        wcnf.append([l], weight=w)                
+            else:
+                raise NotImplementedError(f"{L_norm} norm distance not implelemented.")
+            
+            rtime = resource.getrusage(resource.RUSAGE_CHILDREN).ru_utime + \
+                     resource.getrusage(resource.RUSAGE_SELF).ru_utime
+            
+            if self.slv_name == 'ortools':
+                pb_lin = Bunch(lhs=lhs, coeffs=wght, comp='>=', rhs=0, lb=cost, ub=ub)
+                expl = ortools_oracle(wcnf, pb_lin, lb)
+            else:
+                # self.optns.solver == 'g3':
+#                 wcnf.extend(self.enc.soft[cid].hard)
+#                 lhs = [cl[0] for cl in self.enc.soft[cid].soft]
+#                 wght = [w * (10 ** self.enc.relax) for w in  self.enc.soft[cid].wght]
+#                 print(set([w for w in wght]))
+#                 cost = (self.enc.soft[cid].vmax - self.enc.soft[cid].cost) * (10 ** self.enc.relax)
+                
+                pb_cnf = PBEnc.atleast(lits=lhs, weights=wght, bound=cost, vpool=self.enc.vpool, encoding=3)
+                expl = pysat_oracle(wcnf, pb_cnf, lb)
+
+            rtime = resource.getrusage(resource.RUSAGE_CHILDREN).ru_utime + \
+                     resource.getrusage(resource.RUSAGE_SELF).ru_utime - rtime           
+            rtimes.append(rtime)
+
+            #print(expl, rtime, lb)
+
+            if expl and (sCXp is None or len(expl) < len(sCXp)):
+                sCXp = expl
+                lb = len(expl) - 1
+
+                if len(expl) == 1:
+                    break
+                    
+        return sCXp
+    
         
     
     def enumerate(self, sample, xtype='con', smallest=False, xnum=100):

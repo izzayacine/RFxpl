@@ -1,5 +1,5 @@
 
-
+import sys
 import collections
 from decimal import Decimal
 from itertools import combinations
@@ -18,6 +18,9 @@ from pysat.card import CardEnc, EncType
 
 from .mxreason import ClassEnc
 
+from pysmt.smtlib.parser import SmtLibParser
+from pysmt.shortcuts import And, BOOL, Iff, Ite, Implies, Not, Or, Symbol, get_model
+from pysmt.shortcuts import Equals, ExactlyOne, LT, Plus, REAL, Real, Int, INT, write_smtlib
 
 #
 #==============================================================================
@@ -493,7 +496,7 @@ class MXEncoder(SATEncoder):
             
             ## here is the start cost
             self.soft[clid].cost = cost
-            #print(sum(wghts.values()), cost)
+            #print(self.soft[clid].vmax, cost)
 
             # adding remaining leaves with non-zero weights as soft clauses
             for lit, wght in wghts.items():
@@ -622,4 +625,231 @@ class MXEncoder(SATEncoder):
 
         return cost
 
+#
+#==============================================================================
+class SMTEncoder(SATEncoder):
+    """
+        Encoder of RFs into SMT.
+    """
+
+    def __init__(self, forest, feature_names, from_file=None):
+        """
+            Constructor.
+        """
+        super(SMTEncoder, self).__init__(forest, feature_names, None)
+        self.idmgr = IDPool()
+        self.wv = True #if (self.opts.algo == 'RFwv') else False
+
+        # for interval-based encoding
+        self.intvs, self.imaps, self.ivars, self.lvars = None, None, None, None
+
+        if from_file:
+            raise NotImplementedError("load encoding not implemented yet!")
+            
+
+    def traverse(self, tree, k, prefix=[], tvars={}):
+        if tree.children:
+            pos, neg = self.encode_node(tree)
+
+            self.traverse(tree.children[0], k, prefix + [pos], tvars)
+            self.traverse(tree.children[1], k, prefix + [neg], tvars)
+        else:  # leaf node
+            if self.wv: # RFwv
+                if not len(tvars):
+                    for j in range(self.num_class):
+                        tvars[j] = Symbol(f'class{j}_tr{k}', REAL)
+                # Each class has a contributing wght/pr  [0, .., 1]
+                tvar = And([Equals(tvars[j], Real(float(pr))) for j,pr in enumerate(tree.proba)]) 
+                if prefix:
+                    self.cnf.append(Implies(And(prefix), tvar)) # Path => (c1=w1, ...,c_k=w_k)
+                else:
+                    self.cnf.append(tvar)
+            else: # RFmv
+                # Equals(tvars[tree.label], Real(1.)) # winning class =1 and others =0
+                if tree.label not in tvars:
+                    tvars[tree.label] = Symbol(f'class{tree.label}_tr{k}', BOOL)
+                tvar = tvars[tree.label]
+                if prefix:
+                    self.cnf.append(Implies(And(prefix), tvar))
+                else:
+                    self.cnf.append(tvar)
+                
+
+    def encode_node(self, node):
+        """
+            Encode a node of a tree.
+        """
+
+        if '_' not in node.name:
+            # continuous features => expecting an upper bound
+            # feature and its upper bound (value)
+            f, v = node.name, node.threshold
+
+            existing = True if tuple([f, v]) in self.idmgr.obj2id else False
+            vid = self.idmgr.id(tuple([f, v]))
+            bv = Symbol('bvar{0}'.format(vid), typename=BOOL)
+
+            if not existing:
+                if self.intvs:
+                    d = self.imaps[f][v] + 1
+                    pos, neg = self.ivars[f][:d], self.ivars[f][d:]
+                    self.cnf.append(Iff(bv, Or(pos)))
+                    self.cnf.append(Iff(Not(bv), Or(neg)))
+                else:
+                    fvar, fval = Symbol(f, typename=REAL), Real(v)
+                    self.cnf.append(Iff(bv, LT(fvar, fval)))
+
+            return bv, Not(bv)
+        else:
+            # all features are expected to be categorical and
+            # encoded with one-hot encoding into Booleans
+            # each node is expected to be of the form: f_i < 0.5
+            bv = Symbol(node.name, typename=BOOL)
+
+            # left branch is positive,  i.e. bv is true
+            # right branch is negative, i.e. bv is false
+            return Not(bv), bv
+
+    def compute_intervals(self):
+        # traverse forest and get all possible intervals
+        def traverse_intervals(tree):
+            if tree.children:
+                f = tree.name
+                v = tree.threshold
+                if f in self.intvs:
+                    self.intvs[f].add(v)
+                traverse_intervals(tree.children[0])
+                traverse_intervals(tree.children[1])
+
+        # initializing the intervals
+        self.intvs = {f'{f}': set([]) for f in self.feature_names if '_' not in f}
+
+        for tree in self.forest.trees:
+            traverse_intervals(tree)
+        
+        self.intvs = {f: sorted(self.intvs[f]) + ['+'] for f in six.iterkeys(self.intvs)}
+                    
+        self.imaps, self.ivars = {}, {}
+        
+        for feat, intvs in six.iteritems(self.intvs):
+            self.imaps[feat] = {}
+            self.ivars[feat] = []
+            for i, ub in enumerate(intvs):
+                self.imaps[feat][ub] = i
+
+                ivar = Symbol(name='{0}_intv{1}'.format(feat, i), typename=BOOL)
+                self.ivars[feat].append(ivar)
+                
+    
+    def encode_predict(self, sample):
+        
+        self.target = self.forest.predict_proba(sample) if self.wv else \
+                            self.forest.predict(sample)  # RFwv or RFmv
+        csum = []
+        for j in range(self.num_class):
+            cvar = Symbol('class{0}_score'.format(j), typename=REAL)
+            csum.append(tuple([cvar, []]))
+            
+        # traversing and encoding each tree
+        for i, tree in enumerate(self.forest.trees):
+            # encoding the tree
+            tvars = {}
+            self.traverse(tree, i, [], tvars)
+            if not self.wv: # RFmv, enforce one Boolean term-node is true
+                self.cnf.append(ExactlyOne([tvars[c] for c in tvars]))
+            
+            for clid in tvars:
+                csum[clid][1].append(tvars[clid])
+                
+        # encoding the sums
+        for pair in csum:
+            cvar, tvars = pair
+            aggr_votes = Plus(tvars) if self.wv else Plus([Ite(bv, Real(1.), Real(0.)) for bv in tvars])
+            self.cnf.append(Equals(cvar, aggr_votes))
+            
+            
+    
+    def encode_fdom(self):  
+        # enforce exactly one of the feature values to be chosen
+        # (for categorical features)
+        categories = collections.defaultdict(lambda: [])
+        for f in self.feature_names:
+            if '_' in f:
+                categories[f.split('_')[0]].append(Symbol(name=f, typename=BOOL))
+        for c, feats in six.iteritems(categories):
+            self.cnf.append(ExactlyOne(feats))
+        
+        for f, intvs in six.iteritems(self.ivars):
+            if not len(intvs):
+                continue
+            self.cnf.append(Or(intvs)) 
+            
+    
+    def encode(self, sample):
+        """
+            Do the job.
+        """
+        
+        self.cnf = []        
+        num_tree = len(self.forest.trees)
+        # traverse forest and extract all intervals
+        self.compute_intervals() 
+        # encode trees & predict fnct
+        self.encode_predict(sample) 
+        # domain encoding
+        self.encode_fdom()  
+        
+        return self.cnf, self.intvs, self.imaps, self.ivars
+
+    
+
+    def save_to(self, outfile):
+        """
+            Save the encoding into a file with a given name.
+        """
+
+        if outfile.endswith('.txt'):
+            outfile = outfile[:-3] + 'smt2'
+
+        formula = And(self.cnf)        
+        write_smtlib(formula, outfile)
+
+        # appending additional information
+        with open(outfile, 'r') as fp:
+            contents = fp.readlines()
+
+        # comments
+        comments = ['; features: {0}\n'.format(', '.join(self.feature_names)),
+                '; classes: {0}\n'.format(self.num_class)]
+
+        if self.intvs:
+            for f in self.feature_names:
+                c = '; i {0}: '.format(f)
+                c += ', '.join(['{0}<->{1}'.format(u, v) for u, v in zip(self.intvs[f], self.ivars[f])])
+                comments.append(c + '\n')
+
+        contents = comments + contents
+        with open(outfile, 'w') as fp:
+            fp.writelines(contents)
+            
+    @property    
+    def nVars(self):
+        formula = And(self.cnf)
+        return len(formula.get_free_variables())
+    
+    @property
+    def nClauses(self):
+        if self.cnf is None:
+            return 0
+        nof_asserts = len(self.cnf)
+        return nof_asserts
+    
+    def access(self):
+        """
+            Get access to the encoding, features names, and the number of
+            classes.
+        """
+        feats = {f: i for i, f in enumerate(self.feature_names)}
+        formula = And(self.cnf)
+        return formula, self.intvs, self.imaps, self.ivars, feats, self.num_class
             
