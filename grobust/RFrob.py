@@ -5,7 +5,7 @@
 ##
 ##  Created on: Feb 23, 2023
 ##      Author: Yacine Izza
-##      E-mail: yacine.izza@gmail.com
+##      E-mail: yizza@comp.nus.edu.sg
 ##
 
 import sys
@@ -25,7 +25,7 @@ import math
 from pathlib import Path
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 
-from xrf import RFSklearn, Forest
+from xrf import RFSklearn, Forest, Dataset
 from xrf import SATEncoder
 from pysat.solvers import Solver
 
@@ -146,7 +146,55 @@ class RobustEncoder(SATEncoder):
             eq1 = CardEnc.equals(lits=sv2, vpool=self.vpool, encoding=EncType.cardnetwrk)
             self.cnf.extend(eq1)            
             
-
+    def encode_fdom(self):
+        """
+            encode feature domains
+        """
+        
+#         # enforce exactly one of the feature values to be chosen
+#         # (for categorical features)
+#         self.categories = collections.defaultdict(lambda: [])
+#         for f in self.feature_names:
+#             if '_' in f:
+#                 self.categories[f.split('_')[0]].append(self.newVar(f))        
+#         for c, feats in six.iteritems(self.categories):
+#             # exactly-one feat is True
+#             self.cnf.append(feats)
+#             card = CardEnc.atmost(lits=feats, vpool=self.vpool, encoding=EncType.cardnetwrk)
+#             self.cnf.extend(card.clauses)
+            
+        # lits of intervals   
+        for f, intvs in six.iteritems(self.ivars):
+            if not len(intvs):
+                continue
+            # enforcing that there is at least one interval 
+            # am1 interval is expressed in dom+nodes encoding (below)
+            self.cnf.append(intvs) 
+            #self.printLits(intvs)                    
+        
+        for f, threshold in six.iteritems(self.thvars):
+            for j, thvar in enumerate(threshold):
+                d = j+1
+                pos, neg = self.ivars[f][d:], self.ivars[f][:d] 
+                
+                if j == 0:
+                    assert(len(neg) == 1)
+                    self.cnf.append([thvar, neg[-1]])
+                    self.cnf.append([-thvar, -neg[-1]])
+                else:
+                    self.cnf.append([thvar, neg[-1], -threshold[j-1]])
+                    self.cnf.append([-thvar, threshold[j-1]])
+                    self.cnf.append([-thvar, -neg[-1]])
+                
+                if j == len(threshold) - 1:
+                    assert(len(pos) == 1)
+                    self.cnf.append([-thvar, pos[0]])
+                    self.cnf.append([thvar, -pos[0]])
+                else:
+                    self.cnf.append([-thvar, pos[0], threshold[j+1]])
+                    self.cnf.append([thvar, -pos[0]])
+                    self.cnf.append([thvar, -threshold[j+1]]) 
+                    
     def encode(self, delta):
         """
             Do the job.
@@ -209,10 +257,24 @@ class RobustEncoder(SATEncoder):
 #             self.cnf.append(fvars)
         
         
+        # =========== domain encoding ================ #
+        # (categorical features)
+        self.categories = collections.defaultdict(lambda: [])
+        for f in self.feature_names:
+            if '_' in f:
+                self.categories[f.split('_')[0]].append(self.newVar(f))        
+        for c, feats in six.iteritems(self.categories):
+            # exactly-one feat is True
+            self.cnf.append(feats)
+            card = CardEnc.atmost(lits=feats, vpool=self.vpool, encoding=EncType.cardnetwrk)
+            self.cnf.extend(card.clauses)
+            b_feats = self.duplicate(feats)
+            self.cnf.append(b_feats)
+            card = CardEnc.atmost(lits=b_feats, vpool=self.vpool, encoding=EncType.cardnetwrk)
+            self.cnf.extend(card.clauses)            
+        #################################
         i = len(self.cnf.clauses)
-        
-        # domain encoding
-        self.encode_fdom()
+        self.encode_fdom() # intervals       
         
         # duplicate continous domain encoding for copy b
         self.cnf.extend([self.duplicate(cl) for cl in self.cnf.clauses[i:]]) 
@@ -232,16 +294,16 @@ class RobustEncoder(SATEncoder):
             self.cnf.extend([[-a1, a2, -eqv[int(f[1:])]] for a1,a2 in zip(self.ivars[f],self.ivars2[f])])
         
         # Hamming distance
-        rhs = nof_feats - math.ceil(delta * nof_feats)
-        atls = CardEnc.atleast(lits=eqv, bound=rhs, vpool=self.vpool, encoding=EncType.cardnetwrk)
-        self.cnf.extend(atls)
+#         rhs = nof_feats - math.ceil(delta * nof_feats)
+#         atls = CardEnc.atleast(lits=eqv, bound=rhs, vpool=self.vpool, encoding=EncType.cardnetwrk)
+#         self.cnf.extend(atls)
         
         return self.cnf, self.intvs, self.imaps, self.ivars
 
 #==============================================================================
 class RRF(object):
     """
-        class to encode and verify global robustness of RFs.
+        class to encode and verify robustness of RFs.
     """
     
     def __init__(self, model, feature_names, class_names, verb=0):
@@ -322,7 +384,48 @@ class RRF(object):
             
         return (res == False)
     
-
+#==============================================================================
+class FRF(RRF):
+    """
+        class to encode and verify fariness of RFs.
+    """
+    
+    def verify(self, pfeats, etype='sat'):
+        """
+            farines under protected features
+        """
+        if 'enc' not in dir(self):
+            del self.f # force to rebuild TE with new fnames
+            ##
+            nof_feats = len(self.feature_names)
+            delta = (nof_feats - 1)/nof_feats
+            self.encode(delta, etype)
+            # (un)protected features
+            eqv = [self.enc.newVar(f'eq_{i}') for i in range(nof_feats)]
+            #print(nof_feats)
+            #self.enc.printLits(eqv)
+            unpfeats = set(list(range(nof_feats))) - set(pfeats)
+            self.enc.cnf.extend([[eqv[i]] for i in unpfeats])
+            self.enc.cnf.append([-eqv[i] for i in pfeats]) # optional
+        
+        self.slv = Solver(name="glucose3")
+        time = resource.getrusage(resource.RUSAGE_CHILDREN).ru_utime + \
+                resource.getrusage(resource.RUSAGE_SELF).ru_utime  
+        # pass the cnf formula
+        self.slv.append_formula(self.enc.cnf)
+        # call the sat oracle
+        res = self.slv.solve()           
+        
+        time = resource.getrusage(resource.RUSAGE_CHILDREN).ru_utime + \
+                resource.getrusage(resource.RUSAGE_SELF).ru_utime - time          
+        if self.verbose:
+            print(f' model is {"un" if res else ""}fair')
+            print(' time: {0:.3f}'.format(time))
+            #self.enc.printLits([v  for v in self.slv.get_model() if (v>0) and self.enc.nameVar(abs(v)) and \
+            #                    self.enc.nameVar(abs(v)).startswith('f') ])
+                         
+        return (res == False)    
+    
 #
 #==============================================================================
 def parse_options():
@@ -369,7 +472,7 @@ def usage():
         Prints usage message.
     """
 
-    print('Usage:', os.path.basename(sys.argv[0]), '[options] dataset neural-network')
+    print('Usage:', os.path.basename(sys.argv[0]), '[options] dataset')
     print('Options:')
     print('        -h, --help')
     print('        -d, --delta              Hamming distance delta |x - r|≤d (default = 0.05)')
@@ -380,7 +483,7 @@ def usage():
 #
 #==============================================================================
 
-def main(delta, oracle, filename, verb=0):
+def robust_check(delta, oracle, filename, verb=0):
     
     cls = RFSklearn(filename)
     feature_names, targets = cls.feature_names, cls.targets
@@ -388,6 +491,27 @@ def main(delta, oracle, filename, verb=0):
     
     res = v.verify(delta) 
     enc_info = (v.enc.nVars, v.enc.nClauses, math.ceil(delta * len(v.fnames)))
+    
+    return res, enc_info
+
+def fairness_check(pfeats, oracle, filename, verb=0):
+    
+    cls = RFSklearn(filename)
+    feature_names, targets = cls.feature_names, cls.targets
+    
+    print("loading data ...")
+    dataname = filename.split('_nbestim_')[0]+".csv"
+    data = Dataset(filename=dataname, use_categorical=True)
+    feature_names, targets = data.features, data.targets
+                
+    v = FRF(cls, feature_names, targets, verb)
+    
+    # categorical/OHE feautres
+    #print(v.fnames, data.m_features_)
+    v.fnames = data.m_features_
+    
+    res = v.verify(pfeats) 
+    enc_info = (v.enc.nVars, v.enc.nClauses)
     
     return res, enc_info
 
@@ -400,5 +524,21 @@ if __name__ == '__main__':
         print('.pkl file is missing!')
         exit()  
     
-    res, _ = main(delta, oracle, files[0], verb)
-    print(res)
+    #res, _ = robust_check(delta, oracle, files[0], verb)
+    
+    path = os.path.dirname(Path(__file__).resolve())
+    path = os.path.join(path, '../../RFxpl-experiments/bench/fairml/')
+    
+    files = {
+        os.path.join(path,'adult/adult_data_nbestim_100_maxdepth_6.mod.pkl'): [8, 9],
+        os.path.join(path, 'compas/compas_data_nbestim_100_maxdepth_5.mod.pkl'): [0, 2],
+        os.path.join(path, 'german/german_data_nbestim_100_maxdepth_3.mod.pkl'): [8, 12],
+        os.path.join(path, 'ricci/ricci_data_nbestim_100_maxdepth_3.mod.pkl'): [0]
+    }
+    
+    for fname in files:
+        print(f"Process {Path(fname).name} ....")
+        pfeats = files[fname]
+        res, _ = fairness_check(pfeats, oracle, fname, verb)
+        print()
+        

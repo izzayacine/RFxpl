@@ -5,7 +5,7 @@
 ##
 ##  Created on: Oct 08, 2020
 ##      Author: Yacine Izza
-##      E-mail: yacine.izza@gmail.com
+##      E-mail: yizza@smu.edu.sg
 ##
 
 #
@@ -89,7 +89,7 @@ if __name__ == '__main__':
             params = {'n_trees': options.n_estimators,
                         'depth': options.maxdepth}
             
-            if options.algo == 'breiman':
+            if options.algo == 'breiman' or options.algo == 'RFmv':
                 cls = RFBreiman(**params)
             else:
                 cls = RFSklearn(**params)
@@ -128,6 +128,7 @@ if __name__ == '__main__':
         # read a sample from options.explain
         if options.explain:
             options.explain = [float(v.strip()) for v in options.explain.split(',')]
+            x_bounds = None
             
             if not xrf:
                 print("loading model ...")
@@ -147,6 +148,10 @@ if __name__ == '__main__':
                     X_test = data.transform(X_test) 
                     cls.print_accuracy(X_test, y_test) 
                     
+                    # min, max data
+                    X = data.transform(data.X)
+                    X_min, X_max = np.min(X, axis=0), np.max(X, axis=0)                   
+                    x_bounds = (X_min, X_max)
                 
                 xrf = XRF(cls, feature_names, targets, options.verb)
                 
@@ -154,7 +159,12 @@ if __name__ == '__main__':
                 xrf.ffnames = data.m_features_
                 xrf.readable_sample = lambda x: data.readable_sample(data.transform_inverse(x)[0])
                 options.explain = data.transform(np.array(options.explain))[0]
-                
+            
+            if options.encode:
+                xrf.encode(options.explain, options.etype)
+                xrf.enc.save_to(options.encode)
+                exit(0) 
+            
             if options.xnum > 1:
                 expls = xrf.enumerate(options.explain, options.xtype, options.etype,
                                       options.smallest, options.xnum)
@@ -163,7 +173,8 @@ if __name__ == '__main__':
                 length = [len(x) for x in expls]
                 print(f"avg: {sum(length)/len(expls):.1f}, min: {min(length)}, max: {max(length)}")
             else:
-                expl = xrf.explain(options.explain, options.xtype, options.etype, options.smallest)
+                expl = xrf.explain(options.explain, options.xtype, options.etype, options.smallest,\
+                                   bounds=x_bounds, oracle=options.solver, rlx=options.relax)
                 print(f"expl len: {len(expl)}")
             
             del xrf.enc

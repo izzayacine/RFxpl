@@ -1,5 +1,7 @@
 
 import resource
+from types import SimpleNamespace
+
 import numpy as np
 
 from .encode import SATEncoder, MXEncoder
@@ -15,7 +17,6 @@ from pysat.pb import PBEnc
 
 from .mxreason import MXReasoner, ClassEnc
 from ortools.sat.python import cp_model
-from bunch import Bunch
 
 #
 #==============================================================================
@@ -852,7 +853,7 @@ class MXExplainer(SATExplainer):
                      resource.getrusage(resource.RUSAGE_SELF).ru_utime
             
             if self.slv_name == 'ortools':
-                pb_lin = Bunch(lhs=lhs, coeffs=wght, comp='>=', rhs=0, lb=cost, ub=ub)
+                pb_lin = SimpleNamespace(lhs=lhs, coeffs=wght, lb=cost, ub=ub)
                 expl = ortools_oracle(wcnf, pb_lin, lb)
             else:
                 # self.optns.solver == 'g3':

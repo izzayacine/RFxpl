@@ -2,6 +2,7 @@ import os
 import numpy as np
 
 from decimal import Decimal
+from itertools import product
 from six.moves import range
 import math
 
@@ -505,51 +506,40 @@ class ILPExplainer(Explainer):
                         else:
                             to_test[i] = h
 
-                icxp, xhypos = {}, []   
-                for i,h in enumerate(to_test): 
-                    if h<0: # free features
-                        #f = "f{0}".format(self.sel2fid[self.assums[i]])
-                        f = self.inps[self.sel2vid[self.assums[i]][0]]
-                        for j,I in enumerate(self.enc.ivars[f]):
-                            if model[I-1]>0:
-                                icxp[self.sel2fid[self.assums[i]]] = [j]
-                                break  
-                        fid = self.sel2fid[self.assums[i]]
-                        if j < self.in2Iid[fid]:
-                            cl = self.enc.ivars[f][:self.in2Iid[fid]]
-                        else: 
-                            cl = self.enc.ivars[f][self.in2Iid[fid]+1:]
-                        cl.append(- self.enc.newVar(f'a{fid}_{iters}'))
-                        self.slv.add_clause(cl)
+                icxp, fixed = {}, []
+                for selector, value in zip(self.assums, to_test):
+                    if value < 0:  # free features
+                        fid = self.sel2fid[selector]
+                        f = self.inps[self.sel2vid[selector][0]]
+                        for j, lit in enumerate(self.enc.ivars[f]):
+                            if model[abs(lit) - 1] == lit:
+                                icxp[fid] = [j]
+                                break
                     else:
-                        # fixed features
-                        xhypos.append(self.assums[i])
+                        fixed.append(selector)
 
-                #print(icxp)
-                # inflate CXp 
-                for fid in icxp:
-                    intvs = self.enc.ivars[f'f{fid}']
-                    to_test = xhypos + [self.enc.newVar(f'a{i}_{iters}') for i in icxp if (i < fid)]
+                # The Gurobi cut requires a counterexample at every point in the box.
+                def is_counterexample_slab(ext_fid, ext_j):
+                    literals = []
+                    for fid, indices in icxp.items():
+                        intervals = self.enc.ivars[f'f{fid}']
+                        slab_indices = [ext_j] if fid == ext_fid else indices
+                        literals.append([intervals[j] for j in slab_indices])
+                    return all(self.slv.solve(assumptions=fixed + list(point))
+                               for point in product(*literals))
 
-                    l, u = icxp[fid][0]-1, icxp[fid][0]+1
-                    # inflate upper bound
-                    while (u < self.in2Iid[fid]) and self.slv.solve(assumptions=to_test+[intvs[u]]):
-                        icxp[fid].append(u)
-                        u += 1
-                    # inflate lower bound    
-                    while (l > self.in2Iid[fid]) and self.slv.solve(assumptions=to_test+[intvs[l]]):
-                        icxp[fid].append(l)
-                        l -= 1
-                    if (icxp[fid][0] < self.in2Iid[fid] and  len(icxp[fid]) < len(intvs[:self.in2Iid[fid]])) or \
-                        (icxp[fid][0] > self.in2Iid[fid] and len(icxp[fid]) < len(intvs[self.in2Iid[fid]+1:])):
-                        h = self.enc.newVar(f'a{fid}_{iters}')
-                        self.slv.add_clause([intvs[j] for j in icxp[fid]]+[-h])
+                for fid, indices in icxp.items():
+                    sample_j = self.in2Iid[fid]
+                    witness_j = indices[0]
+                    assert witness_j != sample_j
+                    step = 1 if witness_j < sample_j else -1
+                    for j in range(witness_j + step, sample_j, step):
+                        if not is_counterexample_slab(fid, j):
+                            break
+                        indices.append(j)
 
-                    icxp[fid].sort() 
-                    # icxp[fid] = [icxp[fid][0]] + ([icxp[fid][-1]] if (icxp[fid][-1] > icxp[fid][0]) else []) 
-                    icxp[fid] = (icxp[fid][0], icxp[fid][-1]) # (lb, ub)
-
-                #print(icxp)
+                # Keep interior intervals until all slabs have been checked.
+                icxp = {fid: (min(indices), max(indices)) for fid, indices in icxp.items()}
                 to_block = []
                 # block bounds                    
                 for fid in icxp:
@@ -580,4 +570,3 @@ class ILPExplainer(Explainer):
             print('oracle time:', f'{otime:.3f}')
             
         return iAXp
-        

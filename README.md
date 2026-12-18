@@ -1,36 +1,67 @@
 # RFxpl
 Random Forests eXplainer with SAT
 
+## Installation
 
-### Usage:
+From the repository root, create a virtual environment with CPython 3.8 and install the pinned dependencies.
 
+```sh
+python3.8 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python RFxp.py --help
+```
 
-* Print the Usage:
+The manifest pins scikit-learn to the version used to serialize the bundled Iris models. If PySAT or PyPBLib builds from source on your platform, install a C++ compiler and the Python development headers for your interpreter.
 
-<code>$> ./RFxp.py -h </code>
+The most-general explanation example (`infxp/GiAXp.py`) also requires the optional `gurobipy` package and a Gurobi license.
 
-* Train an RF model:
+## Usage
 
-<code>$> ./RFxp.py -d 4 -n 100  -t  ./tests/iris/iris.csv </code>
+Run these commands from the repository root. The `tests/` directory contains example inputs and bundled models. Training writes generated models to `Classifiers/` by default. Use `-o` (`--output`) to choose a different output directory.
 
-* Explain RF with majority vote (RFmv):
+```sh
+./RFxp.py -h
+```
 
-<code>$> ./RFxp.py -X abd -x '5.4,3.0,4.5,1.5' ./tests/iris/iris_nbestim_100_maxdepth_6.mod.pkl </code>
+### Majority vote (RFmv)
 
-<code>$> ./RFxp.py -X con -x '5.4,3.0,4.5,1.5' ./tests/iris/iris_nbestim_100_maxdepth_6.mod.pkl </code>
+Train a small Iris model, then compute an abductive (`abd`) and a contrastive (`con`) explanation for the same instance.
 
+```sh
+iris=tests/iris/iris.csv
+sample='5.4,3.0,4.5,1.5'
+model=Classifiers/iris/iris_nbestim_10_maxdepth_2.mod.pkl
 
-* Explain RF with weighted vote (RFwv):
+./RFxp.py -t -a RFmv -d 2 -n 10 "$iris"
+./RFxp.py -v -E sat -X abd -x "$sample" "$model" "$iris"
+./RFxp.py -v -E sat -X con -x "$sample" "$model" "$iris"
+```
 
-<code>$> ./RFxp.py -X abd -e mx -x '5.4,3.0,4.5,1.5' ./tests/iris/iris_nbestim_100_maxdepth_6.mod.pkl </code>
+To skip training, use the bundled model at `tests/iris/iris_nbestim_10_maxdepth_2.mod.pkl` in the explanation commands. The `-v` flag prints the feature values in the explanation and requires the Iris CSV as the second positional argument.
 
-<code>$> ./RFxp.py -X con -e mx -x '5.4,3.0,4.5,1.5' ./tests/iris/iris_nbestim_100_maxdepth_6.mod.pkl </code>
+### Weighted vote (RFwv)
 
+Reuse `iris` and `sample` from above. Set a separate output directory so the weighted-vote model has its own path.
 
-* Increase verbosity: 
-Print the explanation feature-values by increasing the verbosity.
+```sh
+model=Classifiers/RFwv/iris/iris_nbestim_10_maxdepth_2.mod.pkl
 
-<code>$> ./RFxp.py -v -X abd -x '5.4,3.0,4.5,1.5' ./tests/iris/iris_nbestim_100_maxdepth_6.mod.pkl ./tests/iris/iris.csv </code>
+./RFxp.py -t -a RFwv -d 2 -n 10 -o Classifiers/RFwv "$iris"
+./RFxp.py -v -E maxsat -X abd -x "$sample" "$model" "$iris"
+./RFxp.py -v -E maxsat -X con -x "$sample" "$model" "$iris"
+```
+
+### Encoding and export
+
+Use `-E` (`--etype`) to select the encoding. Use `sat` for majority vote and `maxsat` for weighted vote. Use `-e` (`--encode`) to pass an output file path when exporting a formula. The CLI currently exports a weighted-vote formula in SMT-LIB format with `-E smt`.
+
+```sh
+./RFxp.py -E smt -e iris.smt2 -x '5.4,3.0,4.5,1.5' \
+  tests/iris/iris_nbestim_10_maxdepth_2.mod.pkl
+```
+
+### Additional examples
 
 * Inflate an explanation:
 Compute inflated explanation when data features are categorical or/and ordinal.
@@ -85,6 +116,45 @@ Please cite the following papers when you use this work:
   doi          = {10.1609/AAAI.V38I11.29170},
   timestamp    = {Tue, 02 Apr 2024 16:32:09 +0200},
   biburl       = {https://dblp.org/rec/conf/aaai/IzzaIS024.bib},
+  bibsource    = {dblp computer science bibliography, https://dblp.org}
+}
+
+@inproceedings{IzzaIRMS-ijcai25,
+  author       = {Yacine Izza and
+                  Alexey Ignatiev and
+                  Sasha Rubin and
+                  Jo{\~{a}}o Marques{-}Silva and
+                  Peter J. Stuckey},
+  title        = {Most General Explanations of Tree Ensembles},
+  booktitle    = {Proceedings of the Thirty-Fourth International Joint Conference on
+                  Artificial Intelligence, {IJCAI} 2025, Montreal, Canada, August 16-22,
+                  2025},
+  pages        = {5463--5471},
+  publisher    = {ijcai.org},
+  year         = {2025},
+  url          = {https://doi.org/10.24963/ijcai.2025/608},
+  doi          = {10.24963/IJCAI.2025/608},
+  timestamp    = {Wed, 24 Sep 2025 17:45:28 +0200},
+  biburl       = {https://dblp.org/rec/conf/ijcai/IzzaIR0S25.bib},
+  bibsource    = {dblp computer science bibliography, https://dblp.org}
+}
+
+@article{IzzaIHSM-corr26,
+  author       = {Yacine Izza and
+                  Alexey Ignatiev and
+                  Xuanxiang Huang and
+                  Peter J. Stuckey and
+                  Jo{\~{a}}o Marques{-}Silva},
+  title        = {Rigorous Explanations for Tree Ensembles},
+  journal      = {CoRR},
+  volume       = {abs/2603.29361},
+  year         = {2026},
+  url          = {https://doi.org/10.48550/arXiv.2603.29361},
+  doi          = {10.48550/ARXIV.2603.29361},
+  eprinttype   = {arXiv},
+  eprint       = {2603.29361},
+  timestamp    = {Fri, 17 Apr 2026 08:04:30 +0200},
+  biburl       = {https://dblp.org/rec/journals/corr/abs-2603-29361.bib},
   bibsource    = {dblp computer science bibliography, https://dblp.org}
 }
 

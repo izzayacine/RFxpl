@@ -44,7 +44,7 @@ class Options(object):
         
 
         # training options
-        self.algo = 'breiman' # ['skl', 'breiman']
+        self.algo = 'RFmv' # ['RFwv', 'RFmv']
         self.n_estimators = 100
         self.maxdepth = 3
         self.testsplit = 0.2
@@ -57,7 +57,7 @@ class Options(object):
         self.mapfile = None
         self.separator = ',' 
         self.solver = 'g3'
-        self.relax = 3
+        self.relax = 2
         self.verb = 0
 
         
@@ -73,10 +73,10 @@ class Options(object):
 
         try:
             opts, args = getopt.getopt(command[1:],
-                                    'a:e:hcd:Mn:o:s:tvx:X:E:N:',
+                                    'a:e:hcd:Mn:o:r:s:tvx:X:E:N:',
                                     ['algo=','encode=', 'help', 'cat-data=',
                                      'maxdepth=', 'minimum', 'nbestims=',
-                                     'output=', 'seed=', 'solver=', 'testsplit=',
+                                     'output=', 'relax=', 'seed=', 'solver=', 'testsplit=',
                                      'train', 'verbose', 'explain=', 'xtype=', 
                                      'etype=', 'xnum=' ])
         except getopt.GetoptError as err:
@@ -87,7 +87,7 @@ class Options(object):
         for opt, arg in opts:
             if opt in ('-a', '--algo'):
                 self.algo = str(arg)
-                assert (self.algo in ['skl', 'breiman'])
+                assert (self.algo in ['RFmv', 'RFwv'])
             elif opt in ('-c', '--cat-data'):
                 self.cat_data = True
             elif opt in ('-d', '--maxdepth'):
@@ -104,7 +104,8 @@ class Options(object):
                 self.n_estimators = int(arg)
             elif opt in ('-o', '--output'):
                 self.output = str(arg)
-    
+            elif opt in ('-r', '--relax'):
+                self.relax = int(arg)    
             elif opt == '--seed':
                 self.seed = int(arg)
             elif opt == '--sep':
@@ -141,15 +142,14 @@ class Options(object):
 
         print('Usage: ' + os.path.basename(self.command[0]) + ' [options] input-file')
         print('Options:')
-        #print('        -a, --accmin=<float>       Minimal accuracy')
-        #print('                                   Available values: [0.0, 1.0] (default = 0.95)')
+        print('        -a, --algo=<mode>          Train with majority vote (RFmv) or weighted vote (RFwv)')
         print('        -c, --cat-data             Treat categorical features as categorical')
         print('                                   (with categorical features info if available)')
         print('        -d, --maxdepth=<int>       Maximal depth of a tree')
         print('                                   Available values: [1, INT_MAX] (default = 3)')
-        #print('        -e, --encode=<smt>         Encode a previously trained model')
-        print('        -E, --etype=<sat>          Type of encoding: SAT-Enc for RFmv and  MxSAT-Enc for RFmw')
-        print('                                   Available values: sat, maxsat (default = sat)')        
+        print('        -e, --encode=<path>        Save the encoding formula to this file (use with -E smt)')
+        print('        -E, --etype=<type>         Select the encoding: sat (RFmv, default), maxsat (RFwv),')
+        print('                                   or smt (SMT-LIB export)')
         print('        -h, --help                 Show this message')
   
         #print('        -m, --map-file=<string>    Path to a file containing a mapping to original feature values. (default: none)')
@@ -158,7 +158,7 @@ class Options(object):
         print('                                   Available values: [1, INT_MAX] (default = 100)')
         print('        -N, --xnum=<int>           Number of explanations to compute')
         print('                                   Available values: [1, INT_MAX], all (default = 1)')
-        print('        -o, --output=<string>      Directory where output files will be stored (default: \'temp\')')
+        print('        -o, --output=<directory>   Output directory for trained models (default: Classifiers)')
         print('        --seed=<int>               Seed for random splitting')
         print('                                   Available values: [1, INT_MAX] (default = 7)')
         print('        --sep=<string>             Field separator used in input file (default = \',\')')
